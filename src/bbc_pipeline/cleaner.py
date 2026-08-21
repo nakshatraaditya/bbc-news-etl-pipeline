@@ -2,7 +2,6 @@ import re
 from html import unescape
 from typing import Any
 
-
 _ws_re = re.compile(r"\s+")
 _ctrl_re = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 

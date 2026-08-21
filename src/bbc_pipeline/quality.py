@@ -1,7 +1,8 @@
 from datetime import datetime
-
+from urllib.parse import urlparse
 
 VALID_CONTENT_TYPES = {"article", "video", "live"}
+DEFAULT_BASE_URL = "https://www.bbc.com/"
 
 
 def is_valid_iso_datetime(value: str) -> bool:
@@ -10,33 +11,34 @@ def is_valid_iso_datetime(value: str) -> bool:
     try:
         datetime.fromisoformat(value.replace("Z", "+00:00"))
         return True
-    except Exception:
+    except ValueError:
         return False
 
 
-def validate_record(record: dict) -> tuple[bool, list[str]]:
+def _expected_prefix(base_url: str) -> str:
+    parsed = urlparse(base_url)
+    return f"{parsed.scheme}://{parsed.netloc}/news/"
+
+
+def validate_record(record: dict, base_url: str = DEFAULT_BASE_URL) -> tuple[bool, list[str]]:
     errors = []
 
-    # 1. Required fields
     if not record.get("url"):
         errors.append("Missing url")
 
     if not record.get("title"):
         errors.append("Missing title")
 
-    if not record.get("published_iso"):
+    published_iso = record.get("published_iso")
+    if not published_iso:
         errors.append("Missing published_iso")
-
-    # 2. Datetime validation
-    if record.get("published_iso") and not is_valid_iso_datetime(record["published_iso"]):
+    elif not is_valid_iso_datetime(published_iso):
         errors.append("Invalid published_iso datetime")
 
-    # 3. URL validation
     url = record.get("url", "")
-    if url and not url.startswith("https://www.bbc.com/news/"):
+    if url and not url.startswith(_expected_prefix(base_url)):
         errors.append("Invalid BBC news URL")
 
-    # 4. Content type validation
     content_type = record.get("content_type")
     if content_type and content_type not in VALID_CONTENT_TYPES:
         errors.append(f"Invalid content_type: {content_type}")
@@ -44,24 +46,24 @@ def validate_record(record: dict) -> tuple[bool, list[str]]:
     return (len(errors) == 0, errors)
 
 
-def filter_valid_records(records: list[dict]) -> tuple[list[dict], list[dict]]:
+def filter_valid_records(
+    records: list[dict], base_url: str = DEFAULT_BASE_URL
+) -> tuple[list[dict], list[dict]]:
     valid = []
     invalid = []
-
     seen_urls = set()
 
-    for r in records:
-        ok, errs = validate_record(r)
+    for record in records:
+        ok, errors = validate_record(record, base_url)
 
-        if r.get("url") in seen_urls:
-            errs.append("Duplicate URL in batch")
+        if record.get("url") in seen_urls:
+            errors.append("Duplicate URL in batch")
             ok = False
 
         if ok:
-            valid.append(r)
-            seen_urls.add(r["url"])
+            valid.append(record)
+            seen_urls.add(record["url"])
         else:
-            r["_errors"] = errs
-            invalid.append(r)
+            invalid.append({**record, "_errors": errors})
 
     return valid, invalid

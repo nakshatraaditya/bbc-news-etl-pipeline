@@ -20,57 +20,52 @@ def main(
     db_file: str = "data/bbc_articles.db",
     base_url: str = "https://www.bbc.com/",
     log_file: str = "logs/pipeline.log",
-) -> None:
-    Path(db_file).parent.mkdir(parents=True, exist_ok=True)
-    Path(log_file).parent.mkdir(parents=True, exist_ok=True)
-
+) -> dict:
     logger = get_logger(log_file)
     run_ts_utc = datetime.now(timezone.utc).isoformat()
 
+    Path(db_file).parent.mkdir(parents=True, exist_ok=True)
     init_db(db_file)
 
-    logger.info("[INFO] Fetching homepage: %s", base_url)
+    logger.info("Fetching homepage: %s", base_url)
     home_html = safe_get_html(base_url)
     if not home_html:
-        logger.error("[ERROR] Could not fetch homepage.")
-        return
+        raise RuntimeError(f"Could not fetch homepage: {base_url}")
 
     links = extract_bbc_links(home_html, base_url, limit=limit)
-    logger.info("[INFO] Links found: %d", len(links))
-
     existing = get_existing_urls(db_file, links)
-    logger.info("[INFO] Already in DB: %d", len(existing))
-
     new_links = [u for u in links if u not in existing]
-    logger.info("[INFO] New links to enrich: %d", len(new_links))
+    logger.info(
+        "Links found: %d | already stored: %d | to enrich: %d",
+        len(links), len(existing), len(new_links),
+    )
 
     ok_count = 0
     fail_count = 0
     parsed_rows: list[dict] = []
 
     for i, url in enumerate(new_links, start=1):
-        logger.info("[INFO] (%d/%d) %s", i, len(new_links), url)
+        logger.info("(%d/%d) %s", i, len(new_links), url)
 
         html = safe_get_html(url)
         if not html:
             fail_count += 1
-            logger.error("[ERROR] Failed to fetch: %s", url)
+            logger.error("Failed to fetch: %s", url)
             time.sleep(sleep_seconds)
             continue
 
         try:
             rec = extract_article_fields(html, url)
             rec["run_ts_utc"] = run_ts_utc
-            rec["published_iso"] = parse_published_to_iso(rec.get("published_raw", ""), run_ts_utc)
-
+            rec["published_iso"] = parse_published_to_iso(rec.get("published_raw", ""))
             rec = clean_record(rec)
-            parsed_rows.append(rec)
-
-            ok_count += 1
-            logger.info("[OK] %s", (rec.get("title") or "")[:85])
-        except Exception as e:
+        except Exception:
             fail_count += 1
-            logger.error("[ERROR] Parse/clean failed for %s -> %s", url, e)
+            logger.exception("Parse/clean failed for %s", url)
+        else:
+            parsed_rows.append(rec)
+            ok_count += 1
+            logger.info("OK: %s", (rec.get("title") or "")[:85])
 
         time.sleep(sleep_seconds)
 
@@ -78,38 +73,32 @@ def main(
     invalid_rows: list[dict] = []
 
     if parsed_rows:
-        valid_rows, invalid_rows = filter_valid_records(parsed_rows)
-        logger.info("[INFO] Valid records: %d", len(valid_rows))
-        logger.info("[INFO] Invalid records: %d", len(invalid_rows))
+        valid_rows, invalid_rows = filter_valid_records(parsed_rows, base_url)
+        logger.info("Valid: %d | invalid: %d", len(valid_rows), len(invalid_rows))
 
         if invalid_rows:
             invalid_path = Path(log_file).parent / "invalid_records.jsonl"
             with invalid_path.open("a", encoding="utf-8") as f:
-                for r in invalid_rows:
-                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
-            logger.warning("[WARN] Wrote invalid records to: %s", str(invalid_path))
+                for row in invalid_rows:
+                    f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            logger.warning("Wrote %d invalid records to %s", len(invalid_rows), invalid_path)
 
     upserted = upsert_articles(db_file, valid_rows)
 
-    logger.info("")
-    logger.info("[SUMMARY]")
-    logger.info("Run timestamp (UTC): %s", run_ts_utc)
-    logger.info("Homepage links scanned: %d", len(links))
-    logger.info("New attempted: %d", len(new_links))
-    logger.info("Enriched OK: %d", ok_count)
-    logger.info("Failed: %d", fail_count)
-    logger.info("Upserted rows: %d", upserted)
-    logger.info("DB: %s", db_file)
-    logger.info("")
-    logger.info("Newest 10 by published_iso:")
+    logger.info(
+        "SUMMARY run=%s scanned=%d attempted=%d ok=%d failed=%d upserted=%d db=%s",
+        run_ts_utc, len(links), len(new_links), ok_count, fail_count, upserted, db_file,
+    )
+    for published_iso, title, url in newest_articles(db_file, 10):
+        logger.info("- %s | %s", published_iso, title)
 
-    newest = newest_articles(db_file, 10)
-    for row in newest:
-        if isinstance(row, dict):
-            logger.info("- %s | %s\n  %s", row.get("published_iso"), row.get("title"), row.get("url"))
-        else:
-            try:
-                published_iso, title, url = row[0], row[1], row[2]
-                logger.info("- %s | %s\n  %s", published_iso, title, url)
-            except Exception:
-                logger.info("- %s", str(row))
+    return {
+        "run_ts_utc": run_ts_utc,
+        "scanned": len(links),
+        "attempted": len(new_links),
+        "ok": ok_count,
+        "failed": fail_count,
+        "valid": len(valid_rows),
+        "invalid": len(invalid_rows),
+        "upserted": upserted,
+    }

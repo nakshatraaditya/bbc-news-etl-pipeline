@@ -1,31 +1,31 @@
-from bs4 import BeautifulSoup
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
+from bs4 import BeautifulSoup
 
-def parse_published_to_iso(published_raw: str, run_ts_utc: str) -> str:
-    """
-    Convert BBC published datetime into ISO-8601 with timezone.
-    If parsing fails, fallback to run timestamp.
+
+def parse_published_to_iso(published_raw: str) -> str:
+    """Convert a BBC published datetime to ISO-8601 UTC, or "" if unparseable.
+
+    An unparseable value is left empty so the quality gate rejects the record
+    rather than silently recording the scrape time as the publication time.
     """
     if not published_raw:
-        return run_ts_utc
+        return ""
 
     s = published_raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
 
     try:
-        if s.endswith("Z"):
-            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-        else:
-            dt = datetime.fromisoformat(s)
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return ""
 
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
 
-        return dt.isoformat()
-
-    except Exception:
-        return run_ts_utc
+    return dt.astimezone(timezone.utc).isoformat()
 
 
 def detect_content_type(url: str) -> tuple[str, str]:

@@ -1,10 +1,4 @@
-import os
-import sys
-
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
-
-from bbc_pipeline.pipeline import main
+from bbc_pipeline.__main__ import main_entry
 
 if __name__ == "__main__":
-    main()
-
+    main_entry()
