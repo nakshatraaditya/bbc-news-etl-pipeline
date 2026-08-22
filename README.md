@@ -52,7 +52,7 @@ bbc-news-pipeline/
 ## Installation
 
 ```bash
-git clone https://github.com/nakshatraaditya/bbc-news-pipeline.git
+git clone https://github.com/nakshatraaditya/bbc-news-etl-pipeline.git
 cd bbc-news-pipeline
 python3 -m venv .venv
 source .venv/bin/activate
