@@ -6,8 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .cleaner import clean_record
-from .db import get_existing_urls, init_db, newest_articles, upsert_articles
-from .fetcher import safe_get_html
+from .db import get_existing_urls, init_db, newest_articles, record_run, upsert_articles
+from .fetcher import RobotsPolicy, safe_get_html
 from .logger import get_logger
 from .parser import extract_article_fields, parse_published_to_iso
 from .quality import filter_valid_records
@@ -20,12 +20,37 @@ def main(
     db_file: str = "data/bbc_articles.db",
     base_url: str = "https://www.bbc.com/",
     log_file: str = "logs/pipeline.log",
+    respect_robots: bool = True,
 ) -> dict:
+    """Run one scrape. Every run, successful or not, is recorded in ``pipeline_runs``."""
     logger = get_logger(log_file)
     run_ts_utc = datetime.now(timezone.utc).isoformat()
 
     Path(db_file).parent.mkdir(parents=True, exist_ok=True)
     init_db(db_file)
+    record_run(db_file, {"run_ts_utc": run_ts_utc, "status": "running"})
+    try:
+        summary = _run(limit, sleep_seconds, db_file, base_url, log_file, respect_robots,
+                       run_ts_utc, logger)
+    except Exception as e:
+        record_run(db_file, {
+            "run_ts_utc": run_ts_utc,
+            "finished_ts_utc": datetime.now(timezone.utc).isoformat(),
+            "status": "failed",
+            "error": f"{type(e).__name__}: {e}"[:500],
+        })
+        raise
+    summary["finished_ts_utc"] = datetime.now(timezone.utc).isoformat()
+    summary["status"] = "succeeded"
+    record_run(db_file, summary)
+    return summary
+
+
+def _run(limit, sleep_seconds, db_file, base_url, log_file, respect_robots, run_ts_utc,
+         logger) -> dict:
+    robots = RobotsPolicy(enabled=respect_robots)
+    if not robots.allowed(base_url):
+        raise RuntimeError(f"robots.txt disallows {base_url} (or could not be read; see log)")
 
     logger.info("Fetching homepage: %s", base_url)
     home_html = safe_get_html(base_url)
@@ -34,10 +59,12 @@ def main(
 
     links = extract_bbc_links(home_html, base_url, limit=limit)
     existing = get_existing_urls(db_file, links)
-    new_links = [u for u in links if u not in existing]
+    candidates = [u for u in links if u not in existing]
+    new_links = [u for u in candidates if robots.allowed(u)]
+    skipped_robots = len(candidates) - len(new_links)
     logger.info(
-        "Links found: %d | already stored: %d | to enrich: %d",
-        len(links), len(existing), len(new_links),
+        "Links found: %d | already stored: %d | disallowed by robots.txt: %d | to enrich: %d",
+        len(links), len(existing), skipped_robots, len(new_links),
     )
 
     ok_count = 0
@@ -96,6 +123,7 @@ def main(
         "run_ts_utc": run_ts_utc,
         "scanned": len(links),
         "attempted": len(new_links),
+        "skipped_robots": skipped_robots,
         "ok": ok_count,
         "failed": fail_count,
         "valid": len(valid_rows),
