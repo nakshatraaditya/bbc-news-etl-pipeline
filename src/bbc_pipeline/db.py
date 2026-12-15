@@ -43,6 +43,24 @@ def init_db(db_file: str) -> None:
             "CREATE INDEX IF NOT EXISTS idx_articles_published_iso "
             "ON articles (published_iso DESC)"
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS pipeline_runs (
+                run_ts_utc TEXT PRIMARY KEY,
+                finished_ts_utc TEXT,
+                status TEXT,
+                scanned INTEGER,
+                attempted INTEGER,
+                skipped_robots INTEGER,
+                ok INTEGER,
+                failed INTEGER,
+                valid INTEGER,
+                invalid INTEGER,
+                upserted INTEGER,
+                error TEXT
+            )
+            """
+        )
 
 
 def get_existing_urls(db_file: str, urls: list[str]) -> set[str]:
@@ -104,3 +122,32 @@ def newest_articles(db_file: str, n: int = 10) -> list[tuple]:
             """,
             (n,),
         ).fetchall()
+
+
+_RUN_FIELDS = (
+    "run_ts_utc", "finished_ts_utc", "status", "scanned", "attempted", "skipped_robots",
+    "ok", "failed", "valid", "invalid", "upserted", "error",
+)
+
+
+def record_run(db_file: str, summary: dict) -> None:
+    """Insert or update one row of run history (missing fields are stored as NULL)."""
+    row = {k: summary.get(k) for k in _RUN_FIELDS}
+    cols = ", ".join(_RUN_FIELDS)
+    params = ", ".join(f":{k}" for k in _RUN_FIELDS)
+    updates = ", ".join(f"{k}=excluded.{k}" for k in _RUN_FIELDS if k != "run_ts_utc")
+    with _connect(db_file) as conn:
+        conn.execute(
+            f"INSERT INTO pipeline_runs ({cols}) VALUES ({params}) "
+            f"ON CONFLICT(run_ts_utc) DO UPDATE SET {updates}",
+            row,
+        )
+
+
+def recent_runs(db_file: str, n: int = 10) -> list[dict]:
+    with _connect(db_file) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM pipeline_runs ORDER BY run_ts_utc DESC LIMIT ?", (n,)
+        ).fetchall()
+    return [dict(r) for r in rows]

@@ -17,7 +17,10 @@ scraping, data quality, and pipeline design.
 - Validates every record and quarantines failures instead of storing them
 - Stores results in SQLite with an upsert, so re-runs never duplicate rows
 - Logs the full run to file and console
-- Retries failed HTTP requests with exponential backoff
+- Checks `robots.txt` before every fetch and skips disallowed URLs
+- Retries only transient failures (timeouts, 429, 5xx), honouring `Retry-After`;
+  permanent errors such as 404 fail fast
+- Records every run (success or failure, with counts) in a `pipeline_runs` table
 
 ---
 
@@ -84,6 +87,8 @@ python -m bbc_pipeline
 | `--sleep` | `1.0` | Seconds between article fetches |
 | `--db` | `data/bbc_articles.db` | SQLite database path |
 | `--log` | `logs/pipeline.log` | Log file path |
+| `--ignore-robots` | off | Skip the `robots.txt` check (only for sites you are allowed to crawl) |
+| `--runs N` | | Print the last N recorded runs as JSON lines and exit |
 
 A short run against a scratch database:
 
@@ -91,7 +96,27 @@ A short run against a scratch database:
 bbc-pipeline --limit 10 --sleep 0.5 --db data/dev.db
 ```
 
-The pipeline exits non-zero if the homepage cannot be fetched.
+The pipeline exits non-zero if the homepage cannot be fetched or `robots.txt`
+disallows it. Either way the attempt is recorded:
+
+```bash
+bbc-pipeline --runs 5
+```
+
+---
+
+## Crawling behaviour
+
+- **robots.txt.** Each host's `robots.txt` is fetched once per run and applied
+  with the `NakshWebDataBot` agent token, following RFC 9309: a 4xx response
+  means no restrictions, while a 5xx or network error means the crawler assumes
+  everything is disallowed until the file can be read. Links skipped this way
+  are counted in the run summary (`skipped_robots`).
+- **Retries.** Timeouts, connection errors, 408/425/429 and 5xx responses are
+  retried with exponential backoff, or after the server's `Retry-After` (capped
+  at 60 seconds). Any other 4xx is logged and not retried.
+- **Identification.** Requests carry a User-Agent naming the bot and linking to
+  this repository.
 
 ---
 
@@ -131,6 +156,15 @@ sqlite3 data/bbc_articles.db \
 | `description` | Meta description |
 | `content_type` | `article`, `video`, `live`, or `other` |
 
+Run history lives in `pipeline_runs` (`run_ts_utc`, `finished_ts_utc`,
+`status` of `running`/`succeeded`/`failed`, the per-stage counts, and `error`).
+A row stuck at `running` means the process was killed mid-run.
+
+```bash
+sqlite3 data/bbc_articles.db \
+  "SELECT run_ts_utc, status, ok, failed, skipped_robots FROM pipeline_runs ORDER BY run_ts_utc DESC LIMIT 5;"
+```
+
 ---
 
 ## Tests
@@ -147,5 +181,7 @@ ruff check .
 
 ## Notes
 
-The scraper requests public pages at a configurable delay and identifies itself
-in the User-Agent. Keep `--sleep` at a polite value when increasing `--limit`.
+The scraper requests public pages at a configurable delay, identifies itself in
+the User-Agent and respects `robots.txt`. Keep `--sleep` at a polite value when
+increasing `--limit`. BBC content is copyrighted: this project stores headlines,
+metadata and a first paragraph for personal analysis and does not republish it.

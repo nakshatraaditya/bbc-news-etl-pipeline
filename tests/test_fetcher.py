@@ -48,3 +48,107 @@ class TestSafeGetHtml:
         )
         monkeypatch.setattr(fetcher.time, "sleep", lambda _: None)
         assert fetcher.safe_get_html("https://example.com", retries=1) is None
+
+
+class StatusResponse:
+    """Minimal stand-in for requests.Response with a status code and headers."""
+
+    def __init__(self, status_code=200, text="", headers=None):
+        self.status_code = status_code
+        self.text = text
+        self.headers = headers or {}
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise requests.HTTPError(f"{self.status_code}", response=self)
+
+
+class TestRetryPolicy:
+    def test_404_is_not_retried(self, monkeypatch):
+        calls = {"n": 0}
+
+        def not_found(*a, **k):
+            calls["n"] += 1
+            return StatusResponse(404)
+
+        sleeps = []
+        monkeypatch.setattr(fetcher._session, "get", not_found)
+        monkeypatch.setattr(fetcher.time, "sleep", sleeps.append)
+        assert fetcher.safe_get_html("https://example.com/gone", retries=3) is None
+        assert calls["n"] == 1
+        assert sleeps == []
+
+    def test_429_honours_retry_after(self, monkeypatch):
+        responses = iter([StatusResponse(429, headers={"Retry-After": "7"}), StatusResponse(200, "ok")])
+        sleeps = []
+        monkeypatch.setattr(fetcher._session, "get", lambda *a, **k: next(responses))
+        monkeypatch.setattr(fetcher.time, "sleep", sleeps.append)
+        assert fetcher.safe_get_html("https://example.com") == "ok"
+        assert sleeps == [7.0]
+
+    def test_retry_after_is_capped(self, monkeypatch):
+        responses = iter([StatusResponse(503, headers={"Retry-After": "86400"}), StatusResponse(200, "ok")])
+        sleeps = []
+        monkeypatch.setattr(fetcher._session, "get", lambda *a, **k: next(responses))
+        monkeypatch.setattr(fetcher.time, "sleep", sleeps.append)
+        assert fetcher.safe_get_html("https://example.com") == "ok"
+        assert sleeps == [fetcher.MAX_RETRY_AFTER]
+
+    def test_http_date_retry_after_falls_back_to_backoff(self, monkeypatch):
+        responses = iter([
+            StatusResponse(503, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}),
+            StatusResponse(200, "ok"),
+        ])
+        sleeps = []
+        monkeypatch.setattr(fetcher._session, "get", lambda *a, **k: next(responses))
+        monkeypatch.setattr(fetcher.time, "sleep", sleeps.append)
+        assert fetcher.safe_get_html("https://example.com", backoff=2.0) == "ok"
+        assert sleeps == [2.0]
+
+
+ROBOTS = """
+User-agent: *
+Disallow: /private/
+
+User-agent: NakshWebDataBot
+Disallow: /news/live/
+"""
+
+
+class TestRobotsPolicy:
+    def _serve(self, monkeypatch, response):
+        calls = []
+
+        def get(url, *a, **k):
+            calls.append(url)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        monkeypatch.setattr(fetcher._session, "get", get)
+        return calls
+
+    def test_applies_agent_specific_rules_and_caches_per_origin(self, monkeypatch):
+        calls = self._serve(monkeypatch, StatusResponse(200, ROBOTS))
+        policy = fetcher.RobotsPolicy()
+        assert policy.allowed("https://www.bbc.com/news/articles/abc")
+        assert not policy.allowed("https://www.bbc.com/news/live/xyz")
+        assert policy.allowed("https://www.bbc.com/private/x")  # agent group overrides *
+        assert calls == ["https://www.bbc.com/robots.txt"]
+
+    def test_missing_robots_allows_everything(self, monkeypatch):
+        self._serve(monkeypatch, StatusResponse(404))
+        assert fetcher.RobotsPolicy().allowed("https://example.com/anything")
+
+    def test_server_error_disallows_everything(self, monkeypatch):
+        self._serve(monkeypatch, StatusResponse(503))
+        assert not fetcher.RobotsPolicy().allowed("https://example.com/anything")
+
+    def test_unreachable_disallows_everything(self, monkeypatch):
+        self._serve(monkeypatch, requests.ConnectionError("down"))
+        assert not fetcher.RobotsPolicy().allowed("https://example.com/anything")
+
+    def test_disabled_policy_never_fetches(self, monkeypatch):
+        calls = self._serve(monkeypatch, StatusResponse(503))
+        assert fetcher.RobotsPolicy(enabled=False).allowed("https://example.com/x")
+        assert calls == []
