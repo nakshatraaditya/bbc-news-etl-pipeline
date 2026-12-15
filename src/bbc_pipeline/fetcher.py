@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib import robotparser
 from urllib.parse import urlsplit
 
@@ -21,16 +23,30 @@ _session = requests.Session()
 _session.headers.update(HEADERS)
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _retry_after_seconds(response: requests.Response | None) -> float | None:
+    """Seconds to wait per ``Retry-After`` (delay-seconds or HTTP-date, RFC 9110
+    section 10.2.3), clamped to ``[0, MAX_RETRY_AFTER]``. ``None`` if absent or
+    unparseable, which means use exponential backoff."""
     if response is None:
         return None
     value = (getattr(response, "headers", None) or {}).get("Retry-After")
     if value is None:
         return None
     try:
-        return min(max(float(value), 0.0), MAX_RETRY_AFTER)
+        seconds = float(value)
     except ValueError:
-        return None  # HTTP-date form: fall back to exponential backoff
+        try:
+            when = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+        if when.tzinfo is None:  # RFC 9110 dates are GMT
+            when = when.replace(tzinfo=timezone.utc)
+        seconds = (when - _now()).total_seconds()
+    return min(max(seconds, 0.0), MAX_RETRY_AFTER)
 
 
 def safe_get_html(url: str, timeout: int = 10, retries: int = 3, backoff: float = 2.0) -> str | None:

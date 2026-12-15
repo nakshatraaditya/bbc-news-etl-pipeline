@@ -1,3 +1,4 @@
+import pytest
 import requests
 
 from bbc_pipeline import fetcher
@@ -94,16 +95,23 @@ class TestRetryPolicy:
         assert fetcher.safe_get_html("https://example.com") == "ok"
         assert sleeps == [fetcher.MAX_RETRY_AFTER]
 
-    def test_http_date_retry_after_falls_back_to_backoff(self, monkeypatch):
-        responses = iter([
-            StatusResponse(503, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"}),
-            StatusResponse(200, "ok"),
-        ])
+    @pytest.mark.parametrize(("header", "expected"), [
+        ("Wed, 21 Oct 2015 07:28:20 GMT", 20.0),    # HTTP-date 20 s ahead
+        ("Wed, 21 Oct 2015 09:00:00 GMT", 60.0),    # far ahead: capped
+        ("Wed, 21 Oct 2015 07:00:00 GMT", 0.0),     # already passed: retry now
+        ("soon, please", 2.0),                      # unparseable: exponential backoff
+    ])
+    def test_http_date_retry_after(self, monkeypatch, header, expected):
+        from datetime import datetime, timezone
+
+        now = datetime(2015, 10, 21, 7, 28, 0, tzinfo=timezone.utc)
+        monkeypatch.setattr(fetcher, "_now", lambda: now)
+        responses = iter([StatusResponse(503, headers={"Retry-After": header}), StatusResponse(200, "ok")])
         sleeps = []
         monkeypatch.setattr(fetcher._session, "get", lambda *a, **k: next(responses))
         monkeypatch.setattr(fetcher.time, "sleep", sleeps.append)
         assert fetcher.safe_get_html("https://example.com", backoff=2.0) == "ok"
-        assert sleeps == [2.0]
+        assert sleeps == [expected]
 
 
 ROBOTS = """
